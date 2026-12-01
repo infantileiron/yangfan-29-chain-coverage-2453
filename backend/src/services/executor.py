@@ -5,13 +5,16 @@ from datetime import timedelta
 
 from sqlalchemy import and_, or_, select, update
 
-from src.business.algorithm import analyze
+from src.business.algorithm import assemble
+from src.business.density import fit_density
+from src.business.observations import read_lots
 from src.business.profile import PROFILE
 from src.config.settings import ARTIFACTS, Session
 from src.constants.workflow import Stage
 from src.models.base import new_id, utcnow
 from src.models.dataset import Dataset
 from src.models.run import Run
+from src.services import looks
 from src.services.audit import record
 from src.services.exports import result_keys
 from src.utils.csv_data import render_csv
@@ -61,31 +64,62 @@ def verify_result(result):
     return result
 
 
+def compute(db, rows, parameter, run_id):
+    """Run the round plan and card ledger inside the caller's transaction."""
+    reference, pilots = read_lots(rows)
+    models = {recipe: fit_density(reference[recipe], recipe)
+              for recipe in sorted({lot.recipe for lot in pilots})}
+    decisions, chains = looks.advance(db, pilots, parameter, models, run_id)
+    density = [models[recipe].report(recipe, parameter, len(reference[recipe]))
+               for recipe in sorted(models)]
+    previous = {row["sample_id"]: row["previous_tested"] for row in decisions}
+    by_id = {lot.lot_id: lot for lot in pilots}
+    return assemble(decisions, by_id, chains, density, parameter, previous)
+
+
+class LeaseLost(Exception):
+    """The run was reclaimed by another worker before this one finished."""
+
+
 def execute(job):
     run_id, lease, parameter, rows = job
     artifact = None
-    result = None
     error = None
     try:
-        result = verify_result(analyze(rows, parameter))
-        artifact = f"{run_id}-{lease}.csv"
-        path = ARTIFACTS / artifact
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text("\ufeff" + render_csv(result["rows"], result_keys(), protect=True), encoding="utf-8")
-        temporary.replace(path)
+        with Session.begin() as db:
+            # Card ledger and run result commit together: a run that loses its
+            # lease, fails verification, or cannot write the artifact leaves no
+            # judged look or issued card behind, so a retry repeats the same
+            # round instead of spending the sequential risk twice.
+            result = verify_result(compute(db, rows, parameter, run_id))
+            artifact = f"{run_id}-{lease}.csv"
+            path = ARTIFACTS / artifact
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text("﻿" + render_csv(result["rows"], result_keys(), protect=True), encoding="utf-8")
+            temporary.replace(path)
+            change = db.execute(update(Run).where(
+                Run.id == run_id, Run.lease == lease, Run.status == Stage.RUNNING.value,
+            ).values(status=Stage.SUCCEEDED.value, result=result, artifact=artifact,
+                     error=None, finished_at=utcnow()))
+            if not change.rowcount:
+                raise LeaseLost()
+            record(db, "worker", f"run_{Stage.SUCCEEDED.value}", run_id)
+    except LeaseLost:
+        # Another worker owns the run now; its transaction is the authoritative
+        # one.  Drop our artifact and change nothing else.
+        if artifact:
+            (ARTIFACTS / artifact).unlink(missing_ok=True)
+        return
     except ValueError as exc:
-        error = str(exc)
+        error, artifact = str(exc), None
     except Exception:
         log.exception("Run %s failed", run_id)
-        error = "计算或导出失败。请检查输入并重新提交。"
+        error, artifact = "计算或导出失败。请检查输入并重新提交。", None
     if error:
-        result = None
-    stage = Stage.FAILED.value if error else Stage.SUCCEEDED.value
-    with Session.begin() as db:
-        change = db.execute(update(Run).where(Run.id == run_id, Run.lease == lease, Run.status == Stage.RUNNING.value).values(
-            status=stage, result=result, artifact=artifact if not error else None, error=error, finished_at=utcnow(),
-        ))
-        if change.rowcount:
-            record(db, "worker", f"run_{stage}", run_id)
-    if artifact and (error or not change.rowcount):
-        (ARTIFACTS / artifact).unlink(missing_ok=True)
+        with Session.begin() as db:
+            change = db.execute(update(Run).where(
+                Run.id == run_id, Run.lease == lease, Run.status == Stage.RUNNING.value,
+            ).values(status=Stage.FAILED.value, result=None, artifact=None,
+                     error=error, finished_at=utcnow()))
+            if change.rowcount:
+                record(db, "worker", f"run_{Stage.FAILED.value}", run_id)

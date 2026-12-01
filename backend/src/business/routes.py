@@ -29,4 +29,5 @@ def inspection_packet(run_id: str):
             "rows": result["rows"],
             "density_by_recipe": result["density_by_recipe"],
             "inspection_cards": cards,
+            "sequential": result.get("sequential"),
         }
