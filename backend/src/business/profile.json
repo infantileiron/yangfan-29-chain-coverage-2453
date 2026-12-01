@@ -1,0 +1,66 @@
+{
+  "title": "踏林骑服·自行车链条润滑覆盖抽验",
+  "subtitle": "根据相机掩膜覆盖比例，核对历史润滑工艺并生成试润批的盲样抽验卡。",
+  "team": "踏林骑服翻新组 · 9 人，负责两种润滑工艺下的租赁车换新链条",
+  "workflow": "清洗员把链条挂入标有批号和序位的挂架。蜡基点涂和油基滴注后，质检员从不同链条各拍一张固定部位的荧光检测图，把有效像素和润滑像素计数导成 CSV。",
+  "pain_points": [
+    "喷头未触发时可能出现完全无覆盖，优质试件也可能达到掩膜的完全覆盖，两端的真实计数需要单列。",
+    "普通对称核会把临近满覆盖的平滑概率移到 100% 以外，班组因而难以比较润滑工艺的低覆盖尾部。",
+    "同一链条的重拍容易被误当成多个独立样本，复抽时也容易重复挑到已经拍过的序位。"
+  ],
+  "upstream": "导入固定光照与分割版本下的链条涂层计数、挂架序位、工艺与历史或试润批号。",
+  "downstream": "将隔离批、盲抽编号及可签入库的批次交给清洗、质检和备件班。",
+  "labels": {"datasets":"链条覆盖测次","runs":"试润批验算","results":"抽验决定","handoff":"绑批取样卡","input":"涂层图样计数 CSV","action":"计算覆盖抽验"},
+  "algorithm": "有界 Beta 核密度、端点概率质量和独立试润抽验",
+  "method": "按工艺以历史批建模。像素比例精确为 0 和 1 的样本各计独立概率质量，内点 x 用 Beta(1+x/h, 1+(1-x)/h) 核平滑，h 固定为 0.012。每个内点核的积分权重为 1/历史样本总数，用正规化不完全 Beta 函数得到严格低于阈值的历史累计概率。试润批每条链只计一张图，用 90% Wilson 区间与 15% 低覆盖率限值比较。任一完全未覆盖或置信下界超限则隔离，置信上界不超限则待签入库，其余盲样追加。已经全检的批次直接按实测百分比判断。追加数按无放回复抽且剩余低覆盖率至少 20% 时发现至少一条的概率不低于 95% 计算，再按批号和序位的 SHA-256 固定排序抽取未测链条。历史与试润批严格分离，拍摄口径和抽样应保持一致。",
+  "seed_name": "踏林_双工艺链条润滑抽验_2026-11-29.csv",
+  "scenario": [
+    "08:20 导入踏林_双工艺链条润滑抽验_2026-11-29.csv。",
+    "08:35 核实两道工艺各有 4 个历史批，合计 192 条历史图样，另有 4 个独立试润批。",
+    "08:45 将覆盖线设为 90%，查看两工艺的端点概率与低覆盖尾部。",
+    "09:00 一并核对 TL-PO02 的无润滑样本与 TL-PW04 的低覆盖比例，暂扣两批。",
+    "09:10 按盲抽卡从 TL-PO03 的未测挂架序位补取独立链条。",
+    "09:25 复核员勾选并签发 TL-PW01，备件班核对签发状态后办理入库。"
+  ],
+  "columns": [
+    {"key":"sample_id","label":"图样编号","type":"text"},
+    {"key":"lot_id","label":"挂架批号","type":"text"},
+    {"key":"stage","label":"批次用途","type":"text","choices":["历史","试润"]},
+    {"key":"recipe","label":"润滑工艺","type":"text","choices":["蜡基点涂","油基滴注"]},
+    {"key":"lot_size","label":"挂架链条总数","type":"number","min":1,"max":1000},
+    {"key":"chain_no","label":"链条挂架序位","type":"number","min":1,"max":1000},
+    {"key":"inspected_pixels","label":"有效像素计数","type":"number","min":100,"max":1000000},
+    {"key":"lubed_pixels","label":"润滑像素计数","type":"number","min":0,"max":1000000}
+  ],
+  "parameter": {"key":"coverage_floor","label":"覆盖率下限","default":0.9,"min":0.75,"max":0.99,"step":0.01,"description":"单件覆盖严格低于该阈值时计入低覆盖。"},
+  "result_columns": [
+    {"key":"sample_id","label":"试润批号"},
+    {"key":"recipe","label":"润滑工艺"},
+    {"key":"chain_count","label":"挂架链条总数"},
+    {"key":"tested","label":"已抽链条数"},
+    {"key":"low","label":"低覆盖链条数"},
+    {"key":"zero","label":"完全未覆盖数"},
+    {"key":"one","label":"完全覆盖数"},
+    {"key":"low_share","label":"实测低覆盖比例"},
+    {"key":"reference_tail","label":"历史低覆盖概率"},
+    {"key":"gap","label":"实测与历史之差"},
+    {"key":"wilson_lower","label":"比例区间下界（全检取实际值）"},
+    {"key":"wilson_upper","label":"比例区间上界（全检取实际值）"},
+    {"key":"decision","label":"批次决定"},
+    {"key":"reason","label":"判定依据"}
+  ],
+  "chart": {"key":"low_share","label":"试润批实测低覆盖比例"},
+  "verification": {
+    "path":"/api/domain/chain-inspection/{run_id}",
+    "assertions":[
+      {"sample_id":"TL-PW01","key":"decision","value":"待签入库"},
+      {"sample_id":"TL-PW01","key":"one","value":4},
+      {"sample_id":"TL-PO02","key":"decision","value":"隔离返润"},
+      {"sample_id":"TL-PO02","key":"zero","value":1},
+      {"sample_id":"TL-PO03","key":"decision","value":"盲样追加"},
+      {"sample_id":"TL-PO03","key":"low","value":3},
+      {"sample_id":"TL-PW04","key":"decision","value":"隔离返润"},
+      {"sample_id":"TL-PW04","key":"wilson_lower","min":0.35}
+    ]
+  }
+}
